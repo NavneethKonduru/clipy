@@ -3,6 +3,7 @@ import {
   groupTokensIntoSegments,
   groupWordsIntoSegments,
   mergePieces,
+  mergeSilenceSpans,
   parseSilencedetectOutput,
   planChunks,
   speechSecIn,
@@ -179,6 +180,47 @@ describe("planChunks", () => {
   });
 });
 
+describe("mergeSilenceSpans", () => {
+  it("returns a copy of empty or single-item arrays", () => {
+    expect(mergeSilenceSpans([])).toEqual([]);
+    expect(mergeSilenceSpans([{ startSec: 1, endSec: 2 }])).toEqual([{ startSec: 1, endSec: 2 }]);
+  });
+
+  it("filters out invalid zero- or negative-duration spans", () => {
+    expect(
+      mergeSilenceSpans([
+        { startSec: 2, endSec: 1 },
+        { startSec: 3, endSec: 3 },
+        { startSec: 4, endSec: 5 },
+      ]),
+    ).toEqual([{ startSec: 4, endSec: 5 }]);
+  });
+
+  it("merges overlapping and contiguous silence spans in unsorted input", () => {
+    const input: SilenceSpan[] = [
+      { startSec: 7, endSec: 10 },
+      { startSec: 1, endSec: 4 },
+      { startSec: 3, endSec: 6 },
+      { startSec: 10, endSec: 12 },
+    ];
+    // [1, 4] and [3, 6] merge to [1, 6]
+    // [7, 10] and [10, 12] merge to [7, 12]
+    expect(mergeSilenceSpans(input)).toEqual([
+      { startSec: 1, endSec: 6 },
+      { startSec: 7, endSec: 12 },
+    ]);
+  });
+
+  it("merges completely subsumed inner spans", () => {
+    const input: SilenceSpan[] = [
+      { startSec: 1, endSec: 10 },
+      { startSec: 2, endSec: 5 },
+      { startSec: 4, endSec: 8 },
+    ];
+    expect(mergeSilenceSpans(input)).toEqual([{ startSec: 1, endSec: 10 }]);
+  });
+});
+
 describe("speechSecIn and trimToSpeech", () => {
   const silences = [
     { startSec: 0, endSec: 2 },
@@ -192,6 +234,92 @@ describe("speechSecIn and trimToSpeech", () => {
   it("trims silence off both edges", () => {
     expect(trimToSpeech(silences, 1, 10)).toEqual({ startSec: 2, endSec: 9 });
     expect(trimToSpeech(silences, 3, 4)).toEqual({ startSec: 3, endSec: 4 });
+  });
+
+  it("does not double-count overlapping silence spans when measuring speech", () => {
+    // Silences [2, 5] and [3, 7] cover [2, 7] (5s of silence in a 10s window).
+    // Without merging, 3s + 4s = 7s silence, yielding 3s speech instead of 5s.
+    const overlapping: SilenceSpan[] = [
+      { startSec: 2, endSec: 5 },
+      { startSec: 3, endSec: 7 },
+    ];
+    expect(speechSecIn(overlapping, 0, 10)).toBe(5);
+  });
+
+  it("prevents speech underflow / false zero speech caused by dense overlapping silences", () => {
+    // 3 overlapping silences in [0, 10]: [1, 6], [2, 7], [3, 8].
+    // True silence union is [1, 8] (7s silence -> 3s speech).
+    // Without merging, 5 + 5 + 5 = 15s silence, which clamped speech to 0 and dropped valid chunks!
+    const dense: SilenceSpan[] = [
+      { startSec: 1, endSec: 6 },
+      { startSec: 2, endSec: 7 },
+      { startSec: 3, endSec: 8 },
+    ];
+    expect(speechSecIn(dense, 0, 10)).toBe(3);
+  });
+
+  it("properly trims contiguous and overlapping silence spans at boundary edges", () => {
+    // Out-of-order contiguous silences at the start: [2, 5] and [0, 2]
+    // Out-of-order overlapping silences at the end: [8, 11] and [7, 9]
+    const boundarySilences: SilenceSpan[] = [
+      { startSec: 2, endSec: 5 },
+      { startSec: 0, endSec: 2 },
+      { startSec: 8, endSec: 11 },
+      { startSec: 7, endSec: 9 },
+    ];
+    expect(trimToSpeech(boundarySilences, 0, 10)).toEqual({ startSec: 5, endSec: 7 });
+  });
+
+  it("handles extreme cases: window fully engulfed in multiple small overlapping silences", () => {
+    // 5 overlapping silences covering [0, 10] entirely: [0, 3], [2, 5], [4, 7], [6, 9], [8, 10]
+    const fullCover: SilenceSpan[] = [
+      { startSec: 0, endSec: 3 },
+      { startSec: 2, endSec: 5 },
+      { startSec: 4, endSec: 7 },
+      { startSec: 6, endSec: 9 },
+      { startSec: 8, endSec: 10 },
+    ];
+    expect(speechSecIn(fullCover, 0, 10)).toBe(0);
+    const trimmed = trimToSpeech(fullCover, 0, 10);
+    expect(trimmed.startSec).toBeGreaterThanOrEqual(trimmed.endSec);
+  });
+
+  it("handles high precision floating point intervals and disjoint multi-clusters", () => {
+    const silences: SilenceSpan[] = [
+      { startSec: 1.0001, endSec: 2.0002 },
+      { startSec: 1.5, endSec: 2.5 }, // overlaps cluster 1 -> [1.0001, 2.5] (dur 1.4999)
+      { startSec: 5.0, endSec: 6.0 },
+      { startSec: 5.5, endSec: 7.0 }, // overlaps cluster 2 -> [5.0, 7.0] (dur 2.0)
+    ];
+    // In window [0, 10]: silence is 1.4999 + 2.0 = 3.4999 => speech is 10 - 3.4999 = 6.5001
+    expect(speechSecIn(silences, 0, 10)).toBeCloseTo(6.5001, 4);
+  });
+
+  it("matches discrete high-resolution time sampling across randomized overlapping intervals", () => {
+    // Fuzz test with 20 random overlapping silence spans
+    const seed = 1234567;
+    let s = seed;
+    const rnd = () => {
+      s = (s * 16807) % 2147483647;
+      return (s - 1) / 2147483646;
+    };
+    const randomSilences: SilenceSpan[] = [];
+    for (let i = 0; i < 20; i++) {
+      const a = rnd() * 8;
+      const b = a + rnd() * 4;
+      randomSilences.push({ startSec: a, endSec: b });
+    }
+    const computedSpeech = speechSecIn(randomSilences, 0, 10);
+    // Discrete simulation with 1,000 steps (0.01s step)
+    const steps = 1000;
+    let simulatedSilent = 0;
+    for (let i = 0; i < steps; i++) {
+      const t = (i + 0.5) * (10 / steps);
+      const isSilent = randomSilences.some((span) => t >= span.startSec && t <= span.endSec);
+      if (isSilent) simulatedSilent++;
+    }
+    const simulatedSpeech = 10 - (simulatedSilent * 10) / steps;
+    expect(computedSpeech).toBeCloseTo(simulatedSpeech, 1);
   });
 });
 

@@ -134,10 +134,31 @@ export function planChunks(silences: SilenceSpan[], totalSec: number, opts: Chun
   return plan;
 }
 
+/** Merge overlapping and contiguous silence spans into disjoint, sorted intervals. */
+export function mergeSilenceSpans(silences: readonly SilenceSpan[]): SilenceSpan[] {
+  if (silences.length <= 1) return [...silences];
+  const sorted = [...silences]
+    .filter((s) => s.endSec > s.startSec)
+    .sort((a, b) => a.startSec - b.startSec || a.endSec - b.endSec);
+  if (sorted.length === 0) return [];
+  const merged: SilenceSpan[] = [{ startSec: sorted[0].startSec, endSec: sorted[0].endSec }];
+  for (let i = 1; i < sorted.length; i++) {
+    const cur = sorted[i];
+    const prev = merged[merged.length - 1];
+    if (cur.startSec <= prev.endSec) {
+      prev.endSec = Math.max(prev.endSec, cur.endSec);
+    } else {
+      merged.push({ startSec: cur.startSec, endSec: cur.endSec });
+    }
+  }
+  return merged;
+}
+
 /** Seconds of [startSec, endSec) not covered by any silence. */
 export function speechSecIn(silences: SilenceSpan[], startSec: number, endSec: number): number {
+  const merged = mergeSilenceSpans(silences);
   let silent = 0;
-  for (const s of silences) {
+  for (const s of merged) {
     const a = Math.max(startSec, s.startSec);
     const b = Math.min(endSec, s.endSec);
     if (b > a) silent += b - a;
@@ -147,9 +168,10 @@ export function speechSecIn(silences: SilenceSpan[], startSec: number, endSec: n
 
 /** Shrink [startSec, endSec) past silences touching either edge. */
 export function trimToSpeech(silences: SilenceSpan[], startSec: number, endSec: number): { startSec: number; endSec: number } {
+  const merged = mergeSilenceSpans(silences);
   let a = startSec;
   let b = endSec;
-  for (const s of silences) {
+  for (const s of merged) {
     if (s.startSec <= a && s.endSec > a) a = Math.min(s.endSec, b);
     if (s.startSec < b && s.endSec >= b) b = Math.max(s.startSec, a);
   }
