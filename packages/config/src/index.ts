@@ -112,6 +112,157 @@ function lineAndColumn(text: string, offset: number): string {
   return `line ${before.length}, column ${before[before.length - 1].length + 1}`;
 }
 
+/**
+ * Scan JSON text to find the exact character offset of a syntax error.
+ * Used when V8's JSON.parse error omits position information (e.g. on unquoted
+ * values or single-quoted strings in Node 22+) or to ensure sensitive file
+ * contents are never exposed in error messages.
+ */
+function findJsonSyntaxErrorOffset(text: string): number | null {
+  let i = 0;
+  const n = text.length;
+
+  function skipWhitespace(): void {
+    while (i < n && (text[i] === " " || text[i] === "\t" || text[i] === "\n" || text[i] === "\r")) {
+      i++;
+    }
+  }
+
+  function parseValue(): boolean {
+    skipWhitespace();
+    if (i >= n) return false;
+    const ch = text[i];
+    if (ch === "{") return parseObject();
+    if (ch === "[") return parseArray();
+    if (ch === '"') return parseString();
+    if (ch === "t" && text.startsWith("true", i)) {
+      i += 4;
+      return true;
+    }
+    if (ch === "f" && text.startsWith("false", i)) {
+      i += 5;
+      return true;
+    }
+    if (ch === "n" && text.startsWith("null", i)) {
+      i += 4;
+      return true;
+    }
+    if (ch === "-" || (ch >= "0" && ch <= "9")) return parseNumber();
+    return false;
+  }
+
+  function parseString(): boolean {
+    if (text[i] !== '"') return false;
+    i++;
+    while (i < n) {
+      const ch = text[i];
+      if (ch === '"') {
+        i++;
+        return true;
+      }
+      if (ch === "\\") {
+        i++;
+        if (i >= n) return false;
+        const esc = text[i];
+        if (esc === "u") {
+          for (let k = 0; k < 4; k++) {
+            i++;
+            if (i >= n || !/[0-9a-fA-F]/.test(text[i])) return false;
+          }
+        }
+      } else if (ch.charCodeAt(0) < 0x20) {
+        return false;
+      }
+      i++;
+    }
+    return false;
+  }
+
+  function parseNumber(): boolean {
+    const start = i;
+    if (text[i] === "-") i++;
+    if (text[i] === "0") {
+      i++;
+    } else if (text[i] >= "1" && text[i] <= "9") {
+      while (i < n && text[i] >= "0" && text[i] <= "9") i++;
+    } else {
+      return false;
+    }
+    if (i < n && text[i] === ".") {
+      i++;
+      if (i >= n || text[i] < "0" || text[i] > "9") return false;
+      while (i < n && text[i] >= "0" && text[i] <= "9") i++;
+    }
+    if (i < n && (text[i] === "e" || text[i] === "E")) {
+      i++;
+      if (i < n && (text[i] === "+" || text[i] === "-")) i++;
+      if (i >= n || text[i] < "0" || text[i] > "9") return false;
+      while (i < n && text[i] >= "0" && text[i] <= "9") i++;
+    }
+    return i > start;
+  }
+
+  function parseObject(): boolean {
+    if (text[i] !== "{") return false;
+    i++;
+    skipWhitespace();
+    if (i < n && text[i] === "}") {
+      i++;
+      return true;
+    }
+    while (i < n) {
+      skipWhitespace();
+      if (!parseString()) return false;
+      skipWhitespace();
+      if (i >= n || text[i] !== ":") return false;
+      i++;
+      if (!parseValue()) return false;
+      skipWhitespace();
+      if (i < n && text[i] === ",") {
+        i++;
+        skipWhitespace();
+        if (i < n && text[i] === "}") return false;
+      } else if (i < n && text[i] === "}") {
+        i++;
+        return true;
+      } else {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  function parseArray(): boolean {
+    if (text[i] !== "[") return false;
+    i++;
+    skipWhitespace();
+    if (i < n && text[i] === "]") {
+      i++;
+      return true;
+    }
+    while (i < n) {
+      if (!parseValue()) return false;
+      skipWhitespace();
+      if (i < n && text[i] === ",") {
+        i++;
+        skipWhitespace();
+        if (i < n && text[i] === "]") return false;
+      } else if (i < n && text[i] === "]") {
+        i++;
+        return true;
+      } else {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  const ok = parseValue();
+  skipWhitespace();
+  if (ok && i === n) return null;
+  return i;
+}
+
 /** The file as saved, validated. A missing file is an empty config. */
 function readStored(path: string): StoredFile {
   let text: string;
@@ -134,8 +285,9 @@ function readStored(path: string): StoredFile {
     raw = JSON.parse(text);
   } catch (error) {
     // V8's message can quote part of the file, which may hold a key. Keep only the position.
-    const position = /position (\d+)/.exec(String((error as Error).message))?.[1];
-    const where = position ? ` at ${lineAndColumn(text, Number(position))}` : "";
+    const positionMatch = /position (\d+)/.exec(String((error as Error).message));
+    const offset = positionMatch ? Number(positionMatch[1]) : findJsonSyntaxErrorOffset(text);
+    const where = offset !== null && offset !== undefined ? ` at ${lineAndColumn(text, offset)}` : "";
     throw new ConfigError(`The config file ${path} is not valid JSON${where}.`);
   }
   const parsed = storedConfigSchema.safeParse(raw);

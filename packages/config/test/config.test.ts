@@ -475,6 +475,40 @@ describe("a malformed file", () => {
     expect(error.stack ?? "").not.toContain("sk-secret-123");
   });
 
+  it("reports line and column for an unquoted key value without exposing secret keys", () => {
+    writeConfig('{\n  "model": { "preset": "openrouter", "apiKey": sk-or-123 }\n}');
+    const error = errorOf(() => loadConfig(env));
+    expect(error.message).toContain(file);
+    expect(error.message).toContain("not valid JSON at line 2, column 48.");
+    expect(error.message).not.toContain("sk-or-123");
+    expect(error.stack ?? "").not.toContain("sk-or-123");
+  });
+
+  it("reports line and column for single-quoted values without exposing text", () => {
+    writeConfig('{\n  "model": { "preset": "openrouter", "apiKey": \'deepgram\' }\n}');
+    const error = errorOf(() => loadConfig(env));
+    expect(error.message).toContain(file);
+    expect(error.message).toContain("not valid JSON at line 2, column 48.");
+    expect(error.message).not.toContain("deepgram");
+    expect(error.stack ?? "").not.toContain("deepgram");
+  });
+
+  it("reports accurate line and column for deeply nested unquoted token with multibyte characters", () => {
+    writeConfig('{\n  "note": "🚀 unicode",\n  "transcription": {\n    "kind": local,\n    "model": "english-fast"\n  }\n}');
+    const error = errorOf(() => loadConfig(env));
+    expect(error.message).toContain(file);
+    expect(error.message).toContain("not valid JSON at line 4, column 13.");
+  });
+
+  it("reports line and column for trailing comma before closing brace without leaking secrets", () => {
+    writeConfig('{\n  "model": {\n    "preset": "gemini",\n    "apiKey": "AIzaSy-secret",\n  }\n}');
+    const error = errorOf(() => loadConfig(env));
+    expect(error.message).toContain(file);
+    expect(error.message).toContain("not valid JSON at line 5, column 3.");
+    expect(error.message).not.toContain("AIzaSy-secret");
+    expect(error.stack ?? "").not.toContain("AIzaSy-secret");
+  });
+
   it("names the bad field", () => {
     writeConfig({ model: { preset: "anthropic", apiKey: "sk-secret-123" } });
     const error = errorOf(() => loadConfig(env));
