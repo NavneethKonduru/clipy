@@ -5,6 +5,7 @@ import {
   chatJSON,
   LLMError,
   MODEL_ERROR,
+  stripCodeFence,
   withModelProvider,
   type ChatOptions,
   type ModelProvider,
@@ -156,6 +157,41 @@ describe("chatJSON", () => {
     const provider: ModelProvider = { baseUrl: server.baseUrl, model: "test-model" };
     const result = await withModelProvider(provider, () => chatJSON(defaultOpts));
     expect(result.parsed).toEqual({ moments: [] });
+  });
+
+  it("parses a fenced reply wrapped in conversational prose", async () => {
+    const server = await createMockServer((_req, res) => {
+      res.setHeader("Content-Type", "application/json");
+      const reply = 'Here are the moments you requested:\n```json\n{"moments": [{"title": "click"}]}\n```\nHope this helps!';
+      res.end(JSON.stringify({ choices: [{ message: { content: reply } }] }));
+    });
+
+    const provider: ModelProvider = { baseUrl: server.baseUrl, model: "test-model" };
+    const result = await withModelProvider(provider, () => chatJSON(defaultOpts));
+    expect(result.parsed).toEqual({ moments: [{ title: "click" }] });
+  });
+
+  it("strips code fences with strict parity to Rust implementation", () => {
+    expect(stripCodeFence('```json\n{"a":1}\n```')).toBe('{"a":1}');
+    expect(stripCodeFence("  ```JSON {} ```  ")).toBe("{}");
+    expect(stripCodeFence("```\n[]\n```")).toBe("[]");
+    expect(stripCodeFence("{}")).toBe("{}");
+    expect(stripCodeFence("```{}")).toBe("```{}");
+    expect(stripCodeFence("``````")).toBe("");
+    expect(stripCodeFence('Here are the moments:\n```json\n{"moments":[]}\n```')).toBe('{"moments":[]}');
+    expect(stripCodeFence('Here are the moments:\n```\n{"moments":[]}\n```\nHope this helps!')).toBe('{"moments":[]}');
+    // Conversational prose containing brackets outside the fence
+    expect(
+      stripCodeFence(
+        'Here is [a list] of (3) moments:\n```json\n{"moments":[{"title":"demo"}]}\n```\nCheck [them] out!',
+      ),
+    ).toBe('{"moments":[{"title":"demo"}]}');
+    // Markdown styling and commentary around fence
+    expect(
+      stripCodeFence(
+        '**Detailed Results:**\n```json\n{"moments":[{"title":"step"}]}\n```\n*Analysis complete.*',
+      ),
+    ).toBe('{"moments":[{"title":"step"}]}');
   });
 
   it.each([

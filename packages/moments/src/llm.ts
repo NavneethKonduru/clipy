@@ -101,9 +101,10 @@ export interface ChatOptions {
   messages: ChatMessage[];
 }
 
-function stripCodeFence(text: string): string {
-  const fenced = /^\s*```(?:json)?\s*([\s\S]*?)\s*```\s*$/i.exec(text);
-  return fenced ? fenced[1] : text;
+export function stripCodeFence(text: string): string {
+  const fenced = /```(?:json)?\s*([\s\S]*?)\s*```/i.exec(text);
+  if (fenced) return fenced[1].trim();
+  return text.trim();
 }
 
 export async function chatJSON<T = unknown>(opts: ChatOptions): Promise<{ parsed: T; raw: { text: string } }> {

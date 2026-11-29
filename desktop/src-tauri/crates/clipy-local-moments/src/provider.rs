@@ -525,21 +525,20 @@ async fn one_attempt(
     serde_json::from_str(strip_code_fence(text)).map_err(|_| PlannerError::Unparseable { status })
 }
 
-/// The JSON inside a ```json fence, or the text itself.
+/// The JSON inside a ```json fence (even when wrapped in conversational prose), or the text itself.
 fn strip_code_fence(text: &str) -> &str {
-    let t = text.trim_start_matches(js::is_space);
-    let Some(rest) = t.strip_prefix("```") else {
-        return text;
-    };
-    let rest = match rest.get(..4) {
-        Some(tag) if tag.eq_ignore_ascii_case("json") => &rest[4..],
-        _ => rest,
-    };
-    let rest = rest.trim_start_matches(js::is_space);
-    let Some(inner) = rest.trim_end_matches(js::is_space).strip_suffix("```") else {
-        return text;
-    };
-    inner.trim_end_matches(js::is_space)
+    if let Some(start_idx) = text.find("```") {
+        let after_start = &text[start_idx + 3..];
+        let after_tag = match after_start.get(..4) {
+            Some(tag) if tag.eq_ignore_ascii_case("json") => &after_start[4..],
+            _ => after_start,
+        };
+        let inner_start = after_tag.trim_start_matches(js::is_space);
+        if let Some(end_idx) = inner_start.find("```") {
+            return inner_start[..end_idx].trim_end_matches(js::is_space);
+        }
+    }
+    text.trim_matches(js::is_space)
 }
 
 /// Validate the model's spoken cues (`parseLocalMoments`): an object with
@@ -707,6 +706,22 @@ mod tests {
         assert_eq!(strip_code_fence("{}"), "{}");
         assert_eq!(strip_code_fence("```{}"), "```{}");
         assert_eq!(strip_code_fence("``````"), "");
+        assert_eq!(
+            strip_code_fence("Here are the moments:\n```json\n{\"moments\":[]}\n```"),
+            "{\"moments\":[]}"
+        );
+        assert_eq!(
+            strip_code_fence("Here are the moments:\n```\n{\"moments\":[]}\n```\nHope this helps!"),
+            "{\"moments\":[]}"
+        );
+        assert_eq!(
+            strip_code_fence("Here is [a list] of (3) moments:\n```json\n{\"moments\":[]}\n```\nCheck [them] out!"),
+            "{\"moments\":[]}"
+        );
+        assert_eq!(
+            strip_code_fence("**Detailed Results:**\n```json\n{\"moments\":[]}\n```\n*Analysis complete.*"),
+            "{\"moments\":[]}"
+        );
     }
 
     #[test]
